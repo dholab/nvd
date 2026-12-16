@@ -182,6 +182,15 @@ sra_test,SRR33296246,illumina,,
 
 Local FASTQ paths should be absolute paths, or absolute symlink paths from the stable filesystem namespace that will also be visible to the machine or cluster worker running NVD. NVD preserves those user-facing symlink paths rather than rewriting them through `realpath`. Example samplesheets in the repo's [assets](./assets) directory are illustrative; replace placeholder FASTQ paths with paths that exist in your run environment before validation.
 
+Paired-end reads that another preprocessing pipeline already wrote as one interleaved file (R1, R2, R1, R2, ...) can go in as they are. Add an `interleaved` column, put the file in `fastq1` (or the chunks in `fastq1_glob`), and leave `fastq2` empty:
+
+```csv
+sample_id,srr,platform,fastq1,fastq2,interleaved
+upstream_sample,,illumina,/absolute/path/to/upstream_sample.interleaved.fastq.gz,,true
+```
+
+NVD then keeps the mates together exactly as it does for an R1/R2 pair: target enrichment keeps or drops both mates of a pair, and pair merging and assembly see paired reads. Without the flag, the same file would be read as single-end reads and the mates would be filtered apart. `true`/`yes`/`1` turn it on, and a blank cell, `false`, or no column at all leaves it off. It applies to Illumina reads only. Turn on `check_pairs` if you also want Deacon to check that each consecutive pair of records has matching names.
+
 Again, while manual setup is supported, it's also more error-prone. We instead recommend users take advantage of the `nvd samplesheet` CLI. It can scan a directory of FASTQ files, infer paired-end samples by filename, preview the generated table, write the CSV, and validate the result before you run the pipeline.
 
 For local FASTQ files:

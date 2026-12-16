@@ -254,3 +254,104 @@ def test_single_input_enrichment_filters_records_independently(
     summary_data = json.loads(summary.read_text(encoding="utf-8"))
     assert summary_data["seqs_in"] == 2
     assert summary_data["seqs_out"] == 1
+
+
+def run_local_enrichment(
+    tmp_path: Path,
+    *,
+    input_interleaved: bool,
+) -> tuple[str, str]:
+    """Run DEACON_ENRICH_TARGET_READS on one local file; return FASTQ and command.
+
+    The file is one interleaved pair whose first mate is target and whose second
+    mate is not. Read as pairs, the whole pair is kept; read as single-end
+    records, only the target mate survives.
+    """
+    reads = tmp_path / "upstream.interleaved.fastq.gz"
+    write_interleaved_fastq(reads, contaminant_mate=MATE_ONE, canonical_names=True)
+    target_index = build_deacon_index(tmp_path)
+    deacon_read_structure = "interleaved" if input_interleaved else "single"
+
+    workflow = tmp_path / "main.nf"
+    workflow.write_text(
+        f"""\
+nextflow.enable.dsl = 2
+
+params.check_pairs = true
+
+include {{ DEACON_ENRICH_TARGET_READS }} from '{DEACON_MODULE}'
+
+workflow {{
+    meta = [
+        id: 'sample_A',
+        platform: 'illumina',
+        source: 'single_file',
+        read_mode: 'single',
+        r1_count: 1,
+        input_interleaved: {str(input_interleaved).lower()},
+        deacon_read_structure: '{deacon_read_structure}',
+    ]
+    filter_policy = [target_enrichment_enabled: true, abs_threshold: 1, rel_threshold: 0.0]
+    DEACON_ENRICH_TARGET_READS(Channel.of(tuple(
+        meta,
+        [file('{reads}')],
+        file('{target_index}'),
+        filter_policy,
+    )))
+    DEACON_ENRICH_TARGET_READS.out.reads.view {{ id, _platform, structure, _reads, _n_in, _n_out ->
+        "ENRICHED ${{id}} ${{structure}}"
+    }}
+}}
+""",
+        encoding="utf-8",
+    )
+
+    environment = os.environ.copy()
+    environment["NXF_ANSI_LOG"] = "false"
+    completed = subprocess.run(  # noqa: S603
+        ["nextflow", "-C", "/dev/null", "run", str(workflow)],  # noqa: S607
+        cwd=tmp_path,
+        env=environment,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+
+    diagnostics = f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+    assert completed.returncode == 0, diagnostics
+    assert f"ENRICHED sample_A {deacon_read_structure}" in completed.stdout, diagnostics
+    outputs = list((tmp_path / "work").glob("**/sample_A.target_enriched.fastq.gz"))
+    assert len(outputs) == 1, outputs
+    with gzip.open(outputs[0], "rt", encoding="utf-8") as handle:
+        output = handle.read()
+    commands = list((tmp_path / "work").glob("**/.command.sh"))
+    assert len(commands) == 1, commands
+    return output, commands[0].read_text(encoding="utf-8")
+
+
+def test_local_interleaved_file_keeps_both_mates_when_one_is_target(
+    tmp_path: Path,
+) -> None:
+    """A declared interleaved file is enriched pair-atomically, as SRA pairs are."""
+    output, command = run_local_enrichment(tmp_path, input_interleaved=True)
+
+    assert "--interleaved" in command
+    assert "--check-pairs" in command
+    assert "@spot/1\n" in output
+    assert "@spot/2\n" in output
+
+
+def test_undeclared_interleaved_file_is_filtered_record_by_record(
+    tmp_path: Path,
+) -> None:
+    """Without the flag the same file is single-end, so the non-target mate drops.
+
+    This is the silent mate loss the interleaved column exists to prevent.
+    """
+    output, command = run_local_enrichment(tmp_path, input_interleaved=False)
+
+    assert "--interleaved" not in command
+    assert "--check-pairs" not in command
+    assert "@spot/1\n" in output
+    assert "@spot/2\n" not in output

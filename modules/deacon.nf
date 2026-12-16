@@ -181,10 +181,16 @@ process DEACON_ENRICH_TARGET_READS {
     def abs_threshold = filter_policy.abs_threshold
     def rel_threshold = filter_policy.rel_threshold
     def check_pairs_arg = params.check_pairs ? "--check-pairs" : ""
+    // An interleaved input file holds both mates, so deacon must read it as
+    // pairs (and may check their names) even though it arrives as one file.
+    def interleaved_input_args = meta.input_interleaved
+        ? "--interleaved ${check_pairs_arg}"
+        : ""
     if (meta.read_mode == "single" && r1_files.size() == 1)
         """
         deacon filter \
             ${deplete_arg} \
+            ${interleaved_input_args} \
             --threads ${task.cpus} \
             --abs-threshold ${abs_threshold} \
             --rel-threshold ${rel_threshold} \
@@ -222,6 +228,7 @@ process DEACON_ENRICH_TARGET_READS {
             --index ${deacon_idx} \
             ${deplete_arg} \
             --reads-list reads.list \
+            ${interleaved_input_args} \
             --threads ${task.cpus} \
             --abs-threshold ${abs_threshold} \
             --rel-threshold ${rel_threshold} \

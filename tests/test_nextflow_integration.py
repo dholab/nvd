@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import hashlib
 import json
 import os
@@ -211,7 +212,93 @@ LOCAL_E2E_SAMPLES = (
         "fastq1": LOCAL_FASTQ_FIXTURES["water_r1"],
         "fastq2": LOCAL_FASTQ_FIXTURES["water_r2"],
     },
+    {
+        # The synthetic_ww_lowcx reads again, delivered the way another
+        # preprocessing pipeline hands them over: one interleaved file
+        # (R1, R2, R1, R2, ...) declared with interleaved=true. It is built at
+        # run time from the committed R1/R2 pair, so it adds no fixture bytes,
+        # and because the reads are identical it must behave exactly like its
+        # paired twin. assert_interleaved_input_matches_its_paired_twin holds
+        # it to that.
+        #
+        # The twin is lowcx because it is a true positive all the way through:
+        # deacon keeps 6,000 of its 100,000 reads, it assembles, and BLAST
+        # names Orf virus. local_hits_exact would prove nothing here, since
+        # deacon keeps none of its reads in this tier, so both twins would
+        # "agree" on reporting nothing whether or not pairing worked.
+        "sample_id": "synthetic_ww_lowcx_interleaved",
+        "source": "single_file",
+        "read_structure": "interleaved",
+        "interleaved_twin_of": "synthetic_ww_lowcx",
+        "interleaved_fastq": "synthetic_ww_lowcx_interleaved.fastq.gz",
+    },
 )
+
+
+def assert_interleaved_input_matches_its_paired_twin(
+    results_root: Path,
+    experiment_rows: list[dict[str, str]],
+) -> None:
+    """Assert an interleaved file gives the same answer as the R1/R2 it came from.
+
+    The decisive check is pair merging. Merging runs only for samples NVD
+    treats as paired, so an interleaved file that lost its flag would have no
+    overlap_merged_pair summary at all. Deacon's step-one counts alone cannot
+    show this on synthetic data: both mates of every target pair come from the
+    virus genome, so filtering pairs or single reads keeps the same 6,000.
+    Matching merge counts and detected taxa then show the rest of the
+    pipeline treated both twins identically.
+    """
+    summary_dir = results_root / "01_target_enrichment" / "summaries"
+
+    def read_counts(summary_path: Path) -> tuple[int, int]:
+        assert summary_path.is_file(), f"Missing deacon summary: {summary_path}"
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        return summary["seqs_in"], summary["seqs_out"]
+
+    for sample in LOCAL_E2E_SAMPLES:
+        twin_id = sample.get("interleaved_twin_of")
+        if twin_id is None:
+            continue
+        compared_ids = (str(sample["sample_id"]), str(twin_id))
+        step_one_counts = {
+            compared_id: read_counts(summary_dir / f"{compared_id}.deacon_filter.json")
+            for compared_id in compared_ids
+        }
+        merged_pair_counts = {
+            compared_id: read_counts(
+                summary_dir
+                / "postmerge"
+                / f"{compared_id}.overlap_merged_pair.per_read_deacon.json",
+            )
+            for compared_id in compared_ids
+        }
+        taxids_by_sample = {
+            compared_id: {
+                row.get("adjusted_taxid", "")
+                for row in experiment_rows
+                if row.get("sample") == compared_id
+            }
+            for compared_id in compared_ids
+        }
+        interleaved_id, paired_id = compared_ids
+        assert step_one_counts[interleaved_id] == step_one_counts[paired_id], (
+            f"Deacon read counts (in, out) differ: {step_one_counts}"
+        )
+        assert merged_pair_counts[interleaved_id] == merged_pair_counts[paired_id], (
+            f"Merged-pair counts (in, out) differ: {merged_pair_counts}"
+        )
+        assert taxids_by_sample[interleaved_id], f"{interleaved_id} reported no rows"
+        assert taxids_by_sample[interleaved_id] == taxids_by_sample[paired_id], (
+            f"Detected taxa differ between interleaved and paired input: "
+            f"{taxids_by_sample}"
+        )
+        print(
+            f"INTERLEAVED INPUT MATCHES ITS PAIRED TWIN: {interleaved_id} == "
+            f"{paired_id} (deacon in/out {step_one_counts[interleaved_id]}, "
+            f"merged pairs in/out {merged_pair_counts[interleaved_id]}, "
+            f"taxa {sorted(taxids_by_sample[interleaved_id])})",
+        )
 
 
 def write_mini_taxdump(taxonomy_dir: Path) -> None:
@@ -907,8 +994,51 @@ def ensure_synthetic_metagenomes() -> None:
     )
 
 
+def interleave_fastq_pair(r1_path: Path, r2_path: Path, output_path: Path) -> None:
+    """Write R1 and R2 records alternately into one gzipped FASTQ.
+
+    This is the layout an upstream preprocessing pipeline produces when it
+    keeps mates together in a single file.
+    """
+    lines_per_record = 4
+    with (
+        gzip.open(r1_path, "rt", encoding="utf-8") as r1_handle,
+        gzip.open(r2_path, "rt", encoding="utf-8") as r2_handle,
+        gzip.open(output_path, "wt", encoding="utf-8") as output_handle,
+    ):
+        while True:
+            r1_record = [r1_handle.readline() for _ in range(lines_per_record)]
+            r2_record = [r2_handle.readline() for _ in range(lines_per_record)]
+            if not r1_record[0] and not r2_record[0]:
+                return
+            assert r1_record[0], "R2 has more records than R1"
+            assert r2_record[0], "R1 has more records than R2"
+            output_handle.writelines(r1_record + r2_record)
+
+
+def write_interleaved_fixtures(local_fastq_dir: Path) -> None:
+    """Build each interleaved e2e input from its paired twin's R1/R2 files."""
+    samples_by_id = {
+        str(sample["sample_id"]): sample
+        for sample in (*LOCAL_E2E_SAMPLES, *SYNTHETIC_METAGENOME_SAMPLES)
+    }
+    for sample in LOCAL_E2E_SAMPLES:
+        twin_id = sample.get("interleaved_twin_of")
+        if twin_id is None:
+            continue
+        twin = samples_by_id[str(twin_id)]
+        interleave_fastq_pair(
+            twin["fastq1"],
+            twin["fastq2"],
+            local_fastq_dir / str(sample["interleaved_fastq"]),
+        )
+
+
 def local_sample_row(sample: dict[str, Any], local_fastq_dir: Path) -> dict[str, str]:
     fastq1 = sample.get("fastq1")
+    interleaved_fastq = sample.get("interleaved_fastq")
+    if isinstance(interleaved_fastq, str):
+        fastq1 = local_fastq_dir / interleaved_fastq
     fastq2 = sample.get("fastq2")
     fastq1_glob = sample.get("fastq1_glob")
     fastq2_glob = sample.get("fastq2_glob")
@@ -927,6 +1057,7 @@ def local_sample_row(sample: dict[str, Any], local_fastq_dir: Path) -> dict[str,
         "fastq2_glob": str(local_fastq_dir / fastq2_glob)
         if isinstance(fastq2_glob, str)
         else "",
+        "interleaved": "true" if isinstance(interleaved_fastq, str) else "",
     }
 
 
@@ -981,6 +1112,7 @@ def write_augmented_samplesheet(run_dir: Path) -> Path:
     }
     for name, target in glob_links.items():
         (local_fastq_dir / name).symlink_to(target.resolve())
+    write_interleaved_fixtures(local_fastq_dir)
 
     fieldnames = [
         "sample_id",
@@ -990,6 +1122,7 @@ def write_augmented_samplesheet(run_dir: Path) -> Path:
         "fastq2",
         "fastq1_glob",
         "fastq2_glob",
+        "interleaved",
     ]
     rows: list[dict[str, str]] = []
     if integration_sra_downloads_enabled():
@@ -1098,6 +1231,8 @@ def write_local_only_samplesheet(run_dir: Path) -> Path:
     can be marked ``slow`` alone. Mirrors the local portion of
     ``write_augmented_samplesheet``.
     """
+    # The interleaved row is built from a synthetic fixture's R1/R2 pair.
+    ensure_synthetic_metagenomes()
     local_fastq_dir = run_dir / "local_fastqs"
     local_fastq_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1113,6 +1248,7 @@ def write_local_only_samplesheet(run_dir: Path) -> Path:
     }
     for name, target in glob_links.items():
         (local_fastq_dir / name).symlink_to(target.resolve())
+    write_interleaved_fixtures(local_fastq_dir)
 
     fieldnames = [
         "sample_id",
@@ -1122,6 +1258,7 @@ def write_local_only_samplesheet(run_dir: Path) -> Path:
         "fastq2",
         "fastq1_glob",
         "fastq2_glob",
+        "interleaved",
     ]
     rows = [local_sample_row(sample, local_fastq_dir) for sample in LOCAL_E2E_SAMPLES]
 
@@ -1729,6 +1866,8 @@ def test_viral_pipeline_completes_end_to_end() -> None:
     for run_info in LOCAL_E2E_SAMPLES:
         record = resolved_by_sample[run_info["sample_id"]]
         assert record["source"] == run_info["source"]
+        if "read_structure" in run_info:
+            assert record["read_structure"] == run_info["read_structure"]
 
     glob_record = resolved_by_sample["local_hits_glob"]
     assert [Path(path).name for path in glob_record["r1"]] == [
@@ -1811,6 +1950,7 @@ def test_viral_pipeline_completes_end_to_end() -> None:
 
         assert_synthetic_metagenome_taxa_detected(experiment_rows)
         assert_negative_controls_report_nothing(experiment_rows)
+        assert_interleaved_input_matches_its_paired_twin(results_root, experiment_rows)
 
         assert_detections_agree_with_the_full_size_run(
             experiment_rows,

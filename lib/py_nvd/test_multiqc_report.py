@@ -306,6 +306,53 @@ def test_roster_uses_fastqc_read_ends_when_sra_structure_was_unknown(
     }
 
 
+def test_roster_reports_interleaved_local_reads_as_interleaved(
+    tmp_path: Path,
+) -> None:
+    """An interleaved file is one FastQC unit but is labelled as pairs."""
+    roster = tmp_path / "resolved_reads.jsonl"
+    roster.write_text(
+        json.dumps(
+            {
+                "sample_id": "upstream_interleaved",
+                "platform": "illumina",
+                "source": "single_file",
+                "read_structure": "interleaved",
+                "read_counts": {"single": 1},
+                "warnings": [],
+            },
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fastqc_root = tmp_path / "fastqc_packages"
+    write_fastqc_package(
+        fastqc_root,
+        alias="upstream_interleaved.raw.single.001",
+        receipt_overrides={
+            "sample_id": "upstream_interleaved",
+            "source": "single_file",
+            "read_end": "single",
+        },
+    )
+    output_dir = tmp_path / "nvd_inputs"
+
+    build_inputs(
+        roster_path=roster,
+        version_path=write_version(tmp_path / "nvd_version.txt"),
+        fastqc_root=fastqc_root,
+        output_dir=output_dir,
+        experimental_enabled=False,
+    )
+
+    roster_section = yaml.safe_load(
+        (output_dir / "nvd_sample_roster_mqc.yaml").read_text(encoding="utf-8"),
+    )
+    assert roster_section["data"]["upstream_interleaved"]["read_structure"] == (
+        "interleaved"
+    )
+
+
 def test_compiler_renders_prepared_query_batches_and_localizes_invalid_payload(
     tmp_path: Path,
 ) -> None:

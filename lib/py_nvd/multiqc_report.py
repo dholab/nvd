@@ -84,7 +84,7 @@ class RosterSample(FrozenModel):
     sample_id: SafeName
     platform: NonEmptyString
     source: ReadSource
-    read_structure: Literal["single", "paired", "unknown"]
+    read_structure: Literal["single", "paired", "interleaved", "unknown"]
     read_counts: dict[ReadEnd, PositiveInt] | None = Field(exclude=True)
     warnings: tuple[str, ...] = ()
 

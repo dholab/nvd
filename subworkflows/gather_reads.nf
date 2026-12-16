@@ -47,7 +47,15 @@ workflow GATHER_READS {
                     source: rec.source,
                     read_mode: rec.source in ["single_file", "single_glob"] ? "single" : "paired",
                 ]
-                meta.deacon_read_structure = meta.read_mode == "paired" ? "interleaved" : "single"
+                // read_mode says how the files are laid out on disk: one file per
+                // chunk ("single") or separate R1/R2 files ("paired"). An
+                // interleaved file is one file per chunk that already holds both
+                // mates, so it keeps read_mode "single" but is flagged here.
+                meta.input_interleaved = rec.read_structure == "interleaved"
+                // Deacon always emits paired input as one interleaved stream, so
+                // everything downstream sees "interleaved" for every paired sample.
+                def holds_pairs = meta.read_mode == "paired" || meta.input_interleaved
+                meta.deacon_read_structure = holds_pairs ? "interleaved" : "single"
                 if (meta.read_mode == "single") {
                     def reads = rec.reads.collect { file(it) }
                     meta.r1_count = reads.size()

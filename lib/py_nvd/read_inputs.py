@@ -7,7 +7,7 @@ import glob
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -34,6 +34,11 @@ PLATFORM_ALIASES = {
     "oxford-nanopore": "ont",
 }
 
+# Accepted spellings for the optional interleaved column. A blank cell, or a
+# samplesheet with no such column at all, means "not interleaved".
+INTERLEAVED_TRUE_VALUES = frozenset({"true", "yes", "1"})
+INTERLEAVED_FALSE_VALUES = frozenset({"", "false", "no", "0"})
+
 
 class ResolutionError(ValueError):
     """Raised when a samplesheet declaration cannot be safely resolved."""
@@ -48,6 +53,7 @@ class SamplesheetRow:
     fastq2: str
     fastq1_glob: str
     fastq2_glob: str
+    interleaved: str = ""
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,9 @@ class ResolvedSample:
     reads: tuple[Path, ...] = ()
     srr: str = ""
     warnings: tuple[str, ...] = ()
+    # True when each file in `reads` holds R1 and R2 records alternately
+    # (R1, R2, R1, R2, ...), as written by another preprocessing pipeline.
+    interleaved: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,6 +95,7 @@ def read_rows(samplesheet: Path) -> tuple[SamplesheetRow, ...]:
                 fastq2=_clean(row.get("fastq2")),
                 fastq1_glob=_clean(row.get("fastq1_glob")),
                 fastq2_glob=_clean(row.get("fastq2_glob")),
+                interleaved=_clean(row.get("interleaved")),
             )
             for row in reader
             if not _clean(row.get("sample_id")).startswith("#")
@@ -399,6 +409,49 @@ def _resolve_sra(
     )
 
 
+def parse_interleaved_flag(sample_id: str, value: str) -> bool:
+    """Read the optional interleaved column as a yes/no answer."""
+    normalized_value = value.lower()
+    if normalized_value in INTERLEAVED_TRUE_VALUES:
+        return True
+    if normalized_value in INTERLEAVED_FALSE_VALUES:
+        return False
+    message = (
+        f'Invalid interleaved value for sample "{sample_id}"\n\n'
+        "The interleaved column must be true or false (yes/no and 1/0 also work), "
+        "or left blank for reads that are not interleaved.\n\n"
+        f"Found:\n\n  {value}"
+    )
+    raise ResolutionError(message)
+
+
+def _validate_interleaved_row(row: SamplesheetRow, platform: str) -> None:
+    """Reject interleaved declarations that cannot describe one paired stream."""
+    problem = ""
+    if row.fastq2 or row.fastq2_glob:
+        problem = (
+            "interleaved reads live in one file per chunk, with R1 and R2 records "
+            "alternating inside it. Leave fastq2 and fastq2_glob empty and put the "
+            "interleaved file in fastq1 (or the chunks in fastq1_glob)."
+        )
+    elif platform != "illumina":
+        problem = (
+            "interleaved is only supported for illumina reads. Nanopore reads are "
+            "single reads with no mate to interleave."
+        )
+    elif not (row.fastq1 or row.fastq1_glob):
+        problem = (
+            "interleaved applies to local FASTQ files given in fastq1 or fastq1_glob. "
+            "SRA accessions are detected as paired or single automatically."
+        )
+    if not problem:
+        return
+    message = (
+        f'Invalid interleaved declaration for sample "{row.sample_id}"\n\n{problem}'
+    )
+    raise ResolutionError(message)
+
+
 def _resolve_row(row: SamplesheetRow) -> ResolvedSample:
     if not row.sample_id:
         message = "Invalid FASTQ declaration\n\nThe sample_id column is required for every row."
@@ -412,7 +465,23 @@ def _resolve_row(row: SamplesheetRow) -> ResolvedSample:
         raise ResolutionError(message)
 
     platform, platform_warnings = normalize_platform(row.sample_id, row.platform)
+    interleaved = parse_interleaved_flag(row.sample_id, row.interleaved)
+    if not interleaved:
+        return _resolve_declared_reads(row, platform, platform_warnings)
 
+    # An interleaved sample resolves exactly like single-end files (one file
+    # per chunk), then carries the flag so the pipeline treats it as pairs.
+    _validate_interleaved_row(row, platform)
+    resolved = _resolve_declared_reads(row, platform, platform_warnings)
+    return replace(resolved, interleaved=True)
+
+
+def _resolve_declared_reads(
+    row: SamplesheetRow,
+    platform: str,
+    platform_warnings: tuple[str, ...],
+) -> ResolvedSample:
+    """Pick the highest-priority read declaration on a row and resolve it."""
     if row.fastq1:
         return _resolve_exact_files(row, platform, platform_warnings)
     if row.fastq2:
@@ -483,6 +552,9 @@ def _sample_to_json(sample: ResolvedSample) -> dict[str, object]:
             "R1": len(sample.r1),
             "R2": len(sample.r2),
         }
+    elif sample.reads and sample.interleaved:
+        read_structure = "interleaved"
+        read_counts = {"single": len(sample.reads)}
     elif sample.reads:
         read_structure = "single"
         read_counts = {"single": len(sample.reads)}

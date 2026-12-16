@@ -167,6 +167,8 @@ The generated CSV uses the lower-level `fastq1_glob` and `fastq2_glob` columns o
 
 Samplesheet validation is includes filesystem checks. Local FASTQ paths and glob patterns must thus be absolute and accessible when validation runs. NVD preserves user-facing absolute symlink paths rather than rewriting them through `realpath`; on clusters, use the stable absolute namespace that nodes can also see.
 
+Interleaved paired-end FASTQs, such as those written by another preprocessing pipeline, are declared by hand rather than generated: add an `interleaved` column set to `true`, put the file in `fastq1` (or its chunks in `fastq1_glob`), and leave `fastq2` and `fastq2_glob` empty. `nvd samplesheet validate` checks the declaration, and NVD treats the sample as paired from target enrichment onward. Only Illumina rows may set it, and SRA rows never need it because their layout is detected automatically.
+
 For Nanopore/ONT reads:
 
 ```bash
