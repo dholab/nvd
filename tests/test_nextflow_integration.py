@@ -1231,8 +1231,6 @@ def write_local_only_samplesheet(run_dir: Path) -> Path:
     can be marked ``slow`` alone. Mirrors the local portion of
     ``write_augmented_samplesheet``.
     """
-    # The interleaved row is built from a synthetic fixture's R1/R2 pair.
-    ensure_synthetic_metagenomes()
     local_fastq_dir = run_dir / "local_fastqs"
     local_fastq_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1248,7 +1246,6 @@ def write_local_only_samplesheet(run_dir: Path) -> Path:
     }
     for name, target in glob_links.items():
         (local_fastq_dir / name).symlink_to(target.resolve())
-    write_interleaved_fixtures(local_fastq_dir)
 
     fieldnames = [
         "sample_id",
@@ -1260,7 +1257,15 @@ def write_local_only_samplesheet(run_dir: Path) -> Path:
         "fastq2_glob",
         "interleaved",
     ]
-    rows = [local_sample_row(sample, local_fastq_dir) for sample in LOCAL_E2E_SAMPLES]
+    # The interleaved twin is left out. This run uses --no_enrichment, so all
+    # 100,000 of its reads would reach SPAdes and alignment plotting (4,187
+    # contig pages), which took the test from minutes to 15m46s while adding
+    # nothing the LIMS checks look at. The main e2e covers interleaved input.
+    rows = [
+        local_sample_row(sample, local_fastq_dir)
+        for sample in LOCAL_E2E_SAMPLES
+        if "interleaved_twin_of" not in sample
+    ]
 
     samplesheet = run_dir / "integration_samplesheet.csv"
     with samplesheet.open("w", newline="", encoding="utf-8") as handle:
