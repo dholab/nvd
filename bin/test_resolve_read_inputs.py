@@ -34,6 +34,7 @@ def write_samplesheet(path: Path, rows: list[dict[str, str]]) -> Path:
         "fastq2",
         "fastq1_glob",
         "fastq2_glob",
+        "interleaved",
     ]
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
@@ -570,3 +571,146 @@ def test_cli_writes_jsonl_and_warnings_to_stderr(
     captured = capsys.readouterr()
     assert 'Warning: sample "S1": using fastq1/fastq2; ignoring srr' in captured.err
     assert read_jsonl(output)[0]["warnings"] == ["using fastq1/fastq2; ignoring srr"]
+
+
+def test_interleaved_single_file_is_marked_interleaved(tmp_path: Path) -> None:
+    """One file holding R1/R2 records alternately keeps the single-file source."""
+    reads = touch(tmp_path / "upstream" / "S1.interleaved.fastq.gz")
+    rows = read_rows(
+        write_samplesheet(
+            tmp_path / "samples.csv",
+            [
+                {
+                    "sample_id": "S1",
+                    "platform": "illumina",
+                    "fastq1": str(reads),
+                    "interleaved": "true",
+                },
+            ],
+        ),
+    )
+    resolved = resolve_rows(rows)
+    output = tmp_path / "resolved.jsonl"
+
+    write_jsonl(resolved.samples, output)
+
+    assert resolved.samples[0].source == "single_file"
+    assert resolved.samples[0].interleaved is True
+    assert read_jsonl(output) == [
+        {
+            "sample_id": "S1",
+            "platform": "illumina",
+            "source": "single_file",
+            "read_structure": "interleaved",
+            "read_counts": {"single": 1},
+            "reads": [str(reads)],
+            "warnings": [],
+        },
+    ]
+
+
+def test_interleaved_glob_is_marked_interleaved(tmp_path: Path) -> None:
+    """Several interleaved chunks stream in natural order as one paired sample."""
+    chunk1 = touch(tmp_path / "chunks" / "S1.part1.fastq.gz")
+    chunk2 = touch(tmp_path / "chunks" / "S1.part2.fastq.gz")
+    rows = read_rows(
+        write_samplesheet(
+            tmp_path / "samples.csv",
+            [
+                {
+                    "sample_id": "S1",
+                    "platform": "illumina",
+                    "fastq1_glob": str(tmp_path / "chunks" / "S1.part*.fastq.gz"),
+                    "interleaved": "yes",
+                },
+            ],
+        ),
+    )
+
+    resolved = resolve_rows(rows)
+
+    assert resolved.samples[0].source == "single_glob"
+    assert resolved.samples[0].reads == (chunk1, chunk2)
+    assert resolved.samples[0].interleaved is True
+
+
+@pytest.mark.parametrize("blank_or_false", ["", "false", "No", "0"])
+def test_interleaved_column_defaults_to_single_end(
+    tmp_path: Path,
+    blank_or_false: str,
+) -> None:
+    reads = touch(tmp_path / "reads.fastq.gz")
+    rows = read_rows(
+        write_samplesheet(
+            tmp_path / "samples.csv",
+            [
+                {
+                    "sample_id": "S1",
+                    "platform": "illumina",
+                    "fastq1": str(reads),
+                    "interleaved": blank_or_false,
+                },
+            ],
+        ),
+    )
+
+    resolved = resolve_rows(rows)
+
+    assert resolved.samples[0].interleaved is False
+
+
+def test_samplesheet_without_interleaved_column_still_resolves(tmp_path: Path) -> None:
+    """Existing samplesheets never had the column and must keep working."""
+    reads = touch(tmp_path / "reads.fastq.gz")
+    samplesheet = tmp_path / "samples.csv"
+    samplesheet.write_text(
+        f"sample_id,srr,platform,fastq1,fastq2\nS1,,illumina,{reads},\n",
+        encoding="utf-8",
+    )
+
+    resolved = resolve_rows(read_rows(samplesheet))
+
+    assert resolved.samples[0].interleaved is False
+
+
+@pytest.mark.parametrize(
+    ("extra_columns", "expected"),
+    [
+        (
+            {"fastq2": "R2"},
+            "interleaved reads live in one file per chunk",
+        ),
+        (
+            {"platform": "ont"},
+            "interleaved is only supported for illumina",
+        ),
+        (
+            {"interleaved": "maybe"},
+            "interleaved column must be true or false",
+        ),
+        (
+            {"fastq1": "", "srr": "SRR123"},
+            "interleaved applies to local FASTQ files",
+        ),
+    ],
+)
+def test_interleaved_validation_errors(
+    tmp_path: Path,
+    extra_columns: dict[str, str],
+    expected: str,
+) -> None:
+    reads = touch(tmp_path / "reads_R1.fastq.gz")
+    mate = touch(tmp_path / "reads_R2.fastq.gz")
+    row = {
+        "sample_id": "S1",
+        "platform": "illumina",
+        "fastq1": str(reads),
+        "interleaved": "true",
+    }
+    row.update(extra_columns)
+    if row.get("fastq2") == "R2":
+        row["fastq2"] = str(mate)
+    rows = read_rows(write_samplesheet(tmp_path / "samples.csv", [row]))
+
+    with pytest.raises(ResolutionError, match=expected):
+        resolve_rows(rows)

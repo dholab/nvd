@@ -43,6 +43,9 @@ class DeaconStreamConfig:
     deplete: bool
     deacon_bin: str
     check_pairs: bool = False
+    # The --reads-list files hold R1 and R2 records alternately, so Deacon
+    # must read them as pairs and keep or drop both mates together.
+    interleaved: bool = False
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rel-threshold", type=float, default=0.0)
     parser.add_argument("--deplete", action="store_true")
     parser.add_argument("--check-pairs", action="store_true")
+    parser.add_argument(
+        "--interleaved",
+        action="store_true",
+        help="The --reads-list files are interleaved paired-end FASTQs.",
+    )
     parser.add_argument("--deacon-bin", default="deacon")
     return parser.parse_args(argv)
 
@@ -97,6 +105,7 @@ def config_from_args(args: argparse.Namespace) -> DeaconStreamConfig:
         deplete=args.deplete,
         deacon_bin=args.deacon_bin,
         check_pairs=args.check_pairs,
+        interleaved=args.interleaved,
     )
 
 
@@ -147,7 +156,10 @@ def validate_config(
     if single == paired:
         message = "Provide either --reads-list for single-end input or both --r1-list and --r2-list for paired input"
         raise StreamError(message)
-    if config.check_pairs and not paired:
+    if config.interleaved and not single:
+        message = "interleaved requires --reads-list input, not R1/R2 lists"
+        raise StreamError(message)
+    if config.check_pairs and not (paired or config.interleaved):
         raise StreamError("check-pairs requires paired input")
     if single:
         validate_files("reads", config.reads)
@@ -209,7 +221,10 @@ def stream_files_to_fifo(
 
 
 def deacon_command(config: DeaconStreamConfig, inputs: tuple[Path, ...]) -> list[str]:
-    pair_args = ["--check-pairs"] if config.check_pairs and config.r1 else []
+    is_paired_input = bool(config.r1) or config.interleaved
+    pair_args = ["--interleaved"] if config.interleaved else []
+    if config.check_pairs and is_paired_input:
+        pair_args.append("--check-pairs")
     command = [
         config.deacon_bin,
         "filter",

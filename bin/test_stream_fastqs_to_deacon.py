@@ -188,7 +188,7 @@ def pair_checking_deacon_runner(report: Path) -> Runner:
     return run
 
 
-def config(
+def config(  # noqa: PLR0913
     tmp_path: Path,
     deacon_bin: str | Path = "deacon",
     *,
@@ -196,6 +196,7 @@ def config(
     r1: tuple[Path, ...] = (),
     r2: tuple[Path, ...] = (),
     check_pairs: bool = False,
+    interleaved: bool = False,
 ) -> DeaconStreamConfig:
     index = tmp_path / "index.dcn"
     index.write_text("fake index", encoding="utf-8")
@@ -213,6 +214,7 @@ def config(
         deplete=False,
         deacon_bin=str(deacon_bin),
         check_pairs=check_pairs,
+        interleaved=interleaved,
     )
 
 
@@ -328,6 +330,43 @@ def test_pair_validation_rejects_single_input_mode(tmp_path: Path) -> None:
     with pytest.raises(StreamError, match="check-pairs requires paired input"):
         run_deacon_stream(
             config(tmp_path, reads=(reads,), check_pairs=True),
+            runner=copying_deacon_runner(),
+        )
+
+
+def test_interleaved_reads_ask_deacon_for_pair_mode(tmp_path: Path) -> None:
+    """An interleaved reads list is one stream that Deacon must read as pairs."""
+    reads = write_fastq(tmp_path / "reads.fastq.gz", ["pair/1", "pair/2"])
+    interleaved = config(tmp_path, reads=(reads,), interleaved=True)
+    checked = config(tmp_path, reads=(reads,), interleaved=True, check_pairs=True)
+    plain_single = config(tmp_path, reads=(reads,))
+
+    assert "--interleaved" in deacon_command(interleaved, (reads,))
+    assert "--check-pairs" not in deacon_command(interleaved, (reads,))
+    assert "--check-pairs" in deacon_command(checked, (reads,))
+    assert "--interleaved" not in deacon_command(plain_single, (reads,))
+
+
+def test_interleaved_input_accepts_pair_validation(tmp_path: Path) -> None:
+    """Pair-name checking is meaningful for an interleaved single stream."""
+    reads = write_fastq(tmp_path / "reads.fastq.gz", ["pair/1", "pair/2"])
+
+    run_deacon_stream(
+        config(tmp_path, reads=(reads,), interleaved=True, check_pairs=True),
+        runner=copying_deacon_runner(),
+    )
+
+    assert "@pair/1" in (tmp_path / "out" / "S1.fastq").read_text(encoding="utf-8")
+
+
+def test_interleaved_rejects_separate_mate_lists(tmp_path: Path) -> None:
+    """Interleaved describes one file per chunk, never separate R1/R2 lists."""
+    r1 = write_fastq(tmp_path / "r1.fastq.gz", ["pair/1"])
+    r2 = write_fastq(tmp_path / "r2.fastq.gz", ["pair/2"])
+
+    with pytest.raises(StreamError, match="interleaved requires --reads-list"):
+        run_deacon_stream(
+            config(tmp_path, r1=(r1,), r2=(r2,), interleaved=True),
             runner=copying_deacon_runner(),
         )
 
@@ -622,6 +661,31 @@ def test_cli_accepts_pair_validation_for_paired_lists(tmp_path: Path) -> None:
     assert loaded.check_pairs is True
 
 
+def test_cli_accepts_interleaved_reads_list(tmp_path: Path) -> None:
+    reads = (write_fastq(tmp_path / "chunk1.fastq.gz", ["pair/1", "pair/2"]),)
+    reads_list = write_path_list(tmp_path / "reads.txt", reads)
+    argv = [
+        "--sample-id",
+        "S1",
+        "--index",
+        str(tmp_path / "index.dcn"),
+        "--output",
+        str(tmp_path / "out.fastq.gz"),
+        "--summary",
+        str(tmp_path / "summary.json"),
+        "--reads-list",
+        str(reads_list),
+        "--interleaved",
+        "--check-pairs",
+    ]
+
+    loaded = config_from_args(parse_args(argv))
+
+    assert loaded.reads == reads
+    assert loaded.interleaved is True
+    assert loaded.check_pairs is True
+
+
 @pytest.fixture(scope="module")
 def deacon_bin() -> str:
     deacon = shutil.which("deacon")
@@ -669,6 +733,7 @@ def run_direct_deacon(
     deacon: str,
     index: Path,
     inputs: tuple[Path, ...],
+    extra_args: tuple[str, ...] = (),
 ) -> Path:
     output = tmp_path / "control" / "out.fastq"
     summary = tmp_path / "control" / "summary.json"
@@ -677,6 +742,7 @@ def run_direct_deacon(
         [
             deacon,
             "filter",
+            *extra_args,
             "--threads",
             "1",
             "--abs-threshold",
@@ -704,6 +770,7 @@ def real_deacon_config(  # noqa: PLR0913
     r1: tuple[Path, ...] = (),
     r2: tuple[Path, ...] = (),
     check_pairs: bool = False,
+    interleaved: bool = False,
 ) -> DeaconStreamConfig:
     return DeaconStreamConfig(
         sample_id="real",
@@ -719,6 +786,7 @@ def real_deacon_config(  # noqa: PLR0913
         deplete=False,
         deacon_bin=deacon,
         check_pairs=check_pairs,
+        interleaved=interleaved,
     )
 
 
@@ -784,6 +852,43 @@ def test_real_deacon_reads_paired_fifo_stream(tmp_path: Path, deacon_bin: str) -
     assert output.index("@L1_A/1") < output.index("@L1_A/2")
     assert output.index("@L2_B/1") < output.index("@L2_B/2")
     assert output.index("@L1_A/2") < output.index("@L2_B/1")
+
+
+def test_real_deacon_reads_interleaved_chunks_as_pairs(
+    tmp_path: Path,
+    deacon_bin: str,
+) -> None:
+    """Interleaved chunks stream through one FIFO exactly like a direct run."""
+    index = build_deacon_index(tmp_path, deacon_bin)
+    chunk1 = write_fastq(tmp_path / "chunk1.fastq.gz", ["C1_A/1", "C1_A/2"])
+    chunk2 = write_fastq(tmp_path / "chunk2.fastq.gz", ["C2_B/1", "C2_B/2"])
+    control_input = concatenate_gzip_to_plain(
+        tmp_path / "control.fastq",
+        (chunk1, chunk2),
+    )
+    control_output = run_direct_deacon(
+        tmp_path,
+        deacon_bin,
+        index,
+        (control_input,),
+        extra_args=("--interleaved", "--check-pairs"),
+    )
+
+    run_deacon_stream(
+        real_deacon_config(
+            tmp_path,
+            deacon_bin,
+            index,
+            reads=(chunk1, chunk2),
+            interleaved=True,
+            check_pairs=True,
+        ),
+    )
+
+    output_path = tmp_path / "real" / "out.fastq"
+    assert output_path.read_bytes() == control_output.read_bytes()
+    output = output_path.read_text(encoding="utf-8")
+    assert output.index("@C1_A/1") < output.index("@C1_A/2") < output.index("@C2_B/1")
 
 
 def test_real_deacon_pair_validation_rejects_mismatched_names(
